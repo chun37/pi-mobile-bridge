@@ -7,7 +7,6 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -203,11 +202,9 @@ fun ColumnScope.ChatScreen(store: BridgeStore, state: BridgeState) {
                 positioned = true
             }
         }
-        LazyColumn(
-            Modifier.weight(1f).fillMaxWidth().testTag("chat"),
-            state = listState,
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ChatTimeline(
+            listState = listState,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {
             items(visibleEntries, key = { it.optString("entryId") }) { entry ->
                 Box(Modifier.fillMaxWidth().testTag("entry:${entry.optString("entryId")}")) {
