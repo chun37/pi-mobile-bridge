@@ -14,6 +14,7 @@ class BridgeStore private constructor(val context: Context) {
     val profiles = Profiles(context)
     val identity = Identity(context)
     private val db = Room.databaseBuilder(context, CacheDb::class.java, "bridge.db").build()
+    private val conversationCache = ConversationCache(java.io.File(context.filesDir, "conversations"), db.cache())
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutable = MutableStateFlow(BridgeState())
     val state: StateFlow<BridgeState> = mutable.asStateFlow()
@@ -25,6 +26,10 @@ class BridgeStore private constructor(val context: Context) {
     private val cacheJobs = mutableMapOf<String, Job>()
     private val resyncJobs = mutableMapOf<String, Job>()
     private val resyncPending = mutableSetOf<String>()
+    private var refreshEventJob: Job? = null
+    private var refreshEventResync = false
+    private var viewJob: Job? = null
+    private val closingViews = mutableSetOf<String>()
     private val transitions = StateTransitions()
     private val terminalControl =
         TerminalControl(scope, { m, p -> request(m, p) }, ::error) { text ->
@@ -127,8 +132,12 @@ class BridgeStore private constructor(val context: Context) {
                     trace.mark("client_ready")
                     client = c
                     c.events = { p ->
-                        scope.launch {
-                            if (client === c) runCatching { onEvent(p) }.onFailure { error(it) }
+                        withContext(Dispatchers.Main.immediate) {
+                            if (client === c) {
+                                try { onEvent(p)
+                                } catch (e: CancellationException) { throw e
+                                } catch (e: Exception) { error(e) }
+                            }
                         }
                     }
                     try {
@@ -228,6 +237,12 @@ class BridgeStore private constructor(val context: Context) {
     }
 
     fun disconnect() {
+        viewJob?.cancel()
+        viewJob = null
+        closingViews.clear()
+        refreshEventJob?.cancel()
+        refreshEventJob = null
+        refreshEventResync = false
         val synchronizing = resyncJobs.values.toList()
         resyncJobs.clear()
         resyncPending.clear()
@@ -329,34 +344,52 @@ class BridgeStore private constructor(val context: Context) {
             applySessionUi(old, SessionUiReducer.viewClosed(mutable.value.sessionUi(old)))
         }
         commandGeneration++
+        viewJob?.cancel()
+        for (unselected in resyncJobs.keys.filter { it != key }) {
+            resyncPending.remove(unselected)
+            resyncJobs.remove(unselected)?.cancel()
+        }
+        if (old.isNotEmpty() && old != key) closingViews.add(old)
+        val profile = mutable.value.profileId
         mutable.value = mutable.value.copy(selected = key, terminal = "", slashCatalog = null,
-            slashLoading = false, slashError = "", commandNotice = "")
-        scope.launch {
-            runCatching {
-                    if (key.isNotEmpty()) loadCachedChat(key)
-                    if (old.isNotEmpty() && old != key && mutable.value.connected) {
-                        request("session.close", JSONObject().put("sessionKey", old))
-                    }
-                    if (mutable.value.connected) {
-                        open(key)
-                        if (key.isNotEmpty()) refreshCommands(key)
-                    }
+            slashLoading = false, slashError = "", commandNotice = "").retainingViewedChat(key)
+        viewJob = scope.launch {
+            try {
+                // End old detail subscriptions first. Keep unacknowledged closes for the
+                // next selection if this read-only transition is cancelled by another tap.
+                for (closing in closingViews.toList()) {
+                    if (closing != key && mutable.value.connected)
+                        request("session.close", JSONObject().put("sessionKey", closing))
+                    closingViews.remove(closing)
                 }
-                .onFailure { error(it) }
+                // Let old snapshot writers release their histories before loading another.
+                cacheJobs.values.toList().forEach { it.join() }
+                yield()
+                if (mutable.value.profileId != profile || mutable.value.selected != key) return@launch
+                if (key.isNotEmpty()) loadCachedChat(key)
+                if (mutable.value.connected) {
+                    open(key)
+                    if (key.isNotEmpty()) refreshCommands(key)
+                }
+            } catch (e: CancellationException) { throw e
+            } catch (e: Exception) {
+                if (mutable.value.profileId == profile && mutable.value.selected == key) error(e)
+            }
         }
     }
 
     private suspend fun loadCachedChat(key: String) {
-        if (key.isEmpty() || mutable.value.chats.containsKey(key)) return
+        if (key.isEmpty() || mutable.value.chats[key].hasLoadedHistory()) return
         val profile = mutable.value.profileId
         val cached = withContext(Dispatchers.IO) {
-            try { db.cache().row(profile, key)?.let { Conversation.from(it.json) }
+            try { conversationCache.read(profile, key)
             } catch (e: CancellationException) { throw e
             } catch (_: Exception) { null }
         } ?: return
         if (mutable.value.profileId == profile && mutable.value.selected == key &&
-            !mutable.value.chats.containsKey(key)) {
-            mutable.value = mutable.value.copy(chats = mutable.value.chats + (key to cached))
+            !mutable.value.chats[key].hasLoadedHistory()) {
+            val pending = mutable.value.chats[key]?.pending.orEmpty()
+            mutable.value = mutable.value.copy(chats = mutable.value.chats + (key to cached.copy(pending = pending)))
         }
     }
 
@@ -398,11 +431,20 @@ class BridgeStore private constructor(val context: Context) {
         mutable.value = mutable.value.copy(chats = mutable.value.chats + (key to chat))
         cacheJobs[key]?.cancel()
         val host = mutable.value.profileId
-        cacheJobs[key] =
-            scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
                 delay(700)
-                withContext(Dispatchers.IO) { db.cache().put(CacheRow(host, key, chat.json())) }
+                withContext(Dispatchers.IO) { conversationCache.write(host, key, chat) }
+            } catch (e: CancellationException) { throw e
+            } catch (e: Exception) {
+                // A disk failure must not terminate the application or its SSH connection.
+                if (mutable.value.profileId == host) error(e)
+            } finally {
+                if (cacheJobs[key] === currentCoroutineContext().job) cacheJobs.remove(key)
             }
+        }
+        cacheJobs[key] = job
+        job.start()
     }
 
     private fun resync(key: String) {
@@ -428,7 +470,8 @@ class BridgeStore private constructor(val context: Context) {
         job.start()
     }
 
-    private suspend fun onEvent(p: JSONObject) {
+    // Never await RPCs here: the same reader must deliver their replies.
+    private fun onEvent(p: JSONObject) {
         val key = p.optString("sessionKey")
         when (p.optString("event")) {
             "sessions.changed" -> {
@@ -468,32 +511,51 @@ class BridgeStore private constructor(val context: Context) {
                 if (!SessionUiReducer.accepts(previous, identity)) return
                 applySessionUi(key, SessionUiReducer.unavailable(SessionUiReducer.metadata(previous, identity)))
                 if (key == mutable.value.selected) {
-                    if (p.optString("reason") == "reload") captureReloadOutput(key)
+                    if (p.optString("reason") == "reload")
+                        captureReloadOutput(key, p.optString("sessionId"), p.optString("instanceId"))
                     resync(key)
                 }
             }
-            "resync" -> {
+            "resync" -> refreshFromEvent(key)
+        }
+    }
+
+    private fun refreshFromEvent(key: String) {
+        val c = client ?: return
+        if (key.isEmpty() || key == mutable.value.selected) refreshEventResync = true
+        if (refreshEventJob?.isActive == true) return
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
                 refresh()
-                val selected = mutable.value.selected
-                if (selected.isNotEmpty() && (key.isEmpty() || key == selected)) resync(selected)
+                if (client === c && refreshEventResync) {
+                    refreshEventResync = false
+                    mutable.value.selected.takeIf { it.isNotEmpty() }?.let(::resync)
+                }
+            } catch (e: CancellationException) { throw e
+            } catch (e: Exception) { if (client === c) error(e)
+            } finally {
+                if (refreshEventJob === currentCoroutineContext().job) refreshEventJob = null
             }
         }
+        refreshEventJob = job
+        job.start()
     }
 
     fun dismissReloadOutput(key: String) {
         mutable.value = mutable.value.copy(reloadOutputs = mutable.value.reloadOutputs - key)
     }
 
-    private fun captureReloadOutput(key: String) {
+    private fun captureReloadOutput(key: String, sessionId: String, instanceId: String) {
         val c = client ?: return
         val profile = mutable.value.profileId
-        val sessionId = mutable.value.sessions.find { it.optString("sessionKey") == key }
-            ?.opt("sessionId") as? String ?: return
+        // The reset identity arrives before sessions.changed. During socket replacement
+        // the list may still describe a temporarily unavailable bridge without IDs.
+        if (!reloadIdentityMatches(mutable.value.sessionUi(key), sessionId, instanceId)) return
         val token = UUID.randomUUID().toString()
         reloadCapture.capture(key, c, sessionId, token, current = {
             client === c && mutable.value.profileId == profile &&
                 mutable.value.reloadOutputs[key]?.requestId == token &&
-                mutable.value.sessions.any { it.optString("sessionKey") == key && it.optString("sessionId") == sessionId }
+                reloadIdentityMatches(mutable.value.sessionUi(key), sessionId, instanceId)
         }) { phase, text ->
             mutable.value = mutable.value.copy(reloadOutputs = mutable.value.reloadOutputs +
                 (key to ReloadOutput(sessionId, token, phase, text)))

@@ -19,6 +19,10 @@ import (
 
 const maxFrame = 24 * 1024 * 1024
 
+// Histories aggregate many individually small messages. Android streams JSON now,
+// so they need not fit the old 24 MiB intermediate-string limit.
+const maxHistoryFrame = 128 * 1024 * 1024
+
 type obj = map[string]any
 
 func str(v any) string  { s, _ := v.(string); return s }
@@ -54,7 +58,11 @@ func rpcWithTimeout(socket, method string, params obj, timeout time.Duration) (o
 		return nil, e
 	}
 	sc := bufio.NewScanner(c)
-	sc.Buffer(make([]byte, 65536), maxFrame)
+	limit := maxFrame
+	if method == "history" {
+		limit = maxHistoryFrame
+	}
+	sc.Buffer(make([]byte, 65536), limit)
 	for sc.Scan() {
 		var r obj
 		if e = json.Unmarshal(sc.Bytes(), &r); e != nil {
@@ -96,6 +104,7 @@ type relay struct {
 	herdrProtocol any
 	herdrDown     bool
 	identities    map[string]string
+	bootstrap     func() error
 }
 
 func (r *relay) write(v obj) {
@@ -262,7 +271,7 @@ func (r *relay) open(key, since string) (obj, error) {
 	c.SetDeadline(time.Now().Add(8 * time.Second))
 	json.NewEncoder(c).Encode(obj{"id": "subscribe", "method": "subscribe", "params": obj{}})
 	sc := bufio.NewScanner(c)
-	sc.Buffer(make([]byte, 65536), maxFrame)
+	sc.Buffer(make([]byte, 65536), maxHistoryFrame)
 	if !sc.Scan() {
 		c.Close()
 		return nil, errors.New("subscribe_failed")
@@ -341,6 +350,12 @@ func (r *relay) handle(req obj) (any, error) {
 	case "hello":
 		if p["protocol"] != float64(1) {
 			return nil, errors.New("unsupported_protocol")
+		}
+		if r.bootstrap != nil {
+			if err := r.bootstrap(); err != nil {
+				return nil, err
+			}
+			r.discover()
 		}
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -568,6 +583,16 @@ func run(in io.Reader, out io.Writer, herdr, dir string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	r := &relay{ctx: ctx, herdr: herdr, dir: dir, out: out, bridges: map[string]bridge{}, sessions: map[string]obj{}, subscriptions: map[string]net.Conn{}, generation: map[string]uint64{}}
+	var bootstrapOnce sync.Once
+	var bootstrapErr error
+	r.bootstrap = func() error {
+		bootstrapOnce.Do(func() {
+			startup, stop := context.WithTimeout(ctx, herdrStartTimeout)
+			defer stop()
+			bootstrapErr = ensureHerdr(startup, herdr, dir)
+		})
+		return bootstrapErr
+	}
 	r.discover()
 	r.workers.Add(2)
 	go func() { defer r.workers.Done(); r.watch() }()

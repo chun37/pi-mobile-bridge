@@ -322,7 +322,7 @@ object Reducer {
             "tool_execution_end" -> {
                 val id = "tool:${p.optString("toolCallId")}"
                 val prior = result.entries.lastOrNull { it.optString("entryId") == id }
-                val card = JSONObject(prior?.toString() ?: "{}")
+                val card = prior?.shallowCopy() ?: JSONObject()
                 p.keys().forEach { key -> card.put(key, p.get(key)) }
                 card.put("entryId", id).put("toolEvent", kind)
                 result =

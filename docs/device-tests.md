@@ -1,5 +1,132 @@
 # 実機試験の再実行
 
+## 最新へ戻るボタン
+
+ChatTimelineUiTestの5件は合成内容だけで表示条件と末尾への移動を確認する。
+ネットワーク、本人の会話、PCへの送信は使わない。
+200件の履歴、画面より長い最終項目、空と短い履歴、項目追加後の再表示を検証する。
+
+```bash
+adb -s "$SERIAL" shell am instrument -w -r \
+  -e class com.chun.pibridge.ChatTimelineUiTest \
+  com.chun.pibridge.test/androidx.test.runner.AndroidJUnitRunner \
+  > /tmp/pibridge-jump-to-latest.log 2>&1
+```
+
+2026年12月8日はNX789Jで新規5件が成功した。
+LongOutputUiTest、MarkdownTableUiTest、MarkdownLinkUiTestを含む26件は初回にリンク1件が失敗し、変更なしの再実行で全26件が成功した。
+
+## 表示用投影と継続受信の回帰
+
+DisplayProjectionDeviceTestの4件は、履歴、通常スナップショット、partialと旧cacheの署名除外を確認する。
+ツール引数と結果内部の同名キーは保持する。
+LiveReceiveStressDeviceTestは合成パケット1200件を本体の受信loop、reducer、cacheとChatScreenへ通し、適用順、scope子ジョブ数とheapを測る。
+ユーザーの接続や会話は使わず、モデルへ送信しない。
+結果はfiles/live-receive-stress-proof.jsonにある。
+
+HistoryMemoryNavigationDeviceTestはreadOnlyExisting=true、profileId、paneを必須とし、otherPaneは任意で指定する。
+3000件超の既存会話と別会話を2往復し、全件resync2回、連続6回の選択、制御resyncからの一覧照会、SSH再接続と60秒表示を確認する。
+GC後160MiB以上ではネットワークを止めて不合格にする。
+結果はfiles/history-memory-navigation-proof.jsonに数値だけを残す。
+プロンプト、reload、abort、ターミナル入力とペイン操作は行わない。
+
+```bash
+adb -s "$SERIAL" shell am instrument -w -r \
+  -e class com.chun.pibridge.DisplayProjectionDeviceTest,com.chun.pibridge.LiveReceiveStressDeviceTest \
+  com.chun.pibridge.test/androidx.test.runner.AndroidJUnitRunner \
+  > /tmp/pibridge-display-memory.log 2>&1
+
+adb -s "$SERIAL" shell am instrument -w -r \
+  -e class com.chun.pibridge.HistoryMemoryNavigationDeviceTest \
+  -e readOnlyExisting true -e profileId "$PROFILE_ID" -e pane "$PANE" \
+  com.chun.pibridge.test/androidx.test.runner.AndroidJUnitRunner \
+  > /tmp/pibridge-history-memory.log 2>&1
+```
+
+2026年12月7日の先行5件と、連続6回選択を追加する前の実会話2件は成功した。
+最終61件回帰は無線ADB中断と端末画面ロックで未完了であり、最新差分の全件合格とはしない。
+am instrumentの終了コード0だけでなく、完了したOK件数を確認する。
+
+## 常駐履歴と受信待ちのメモリ診断
+
+LiveMemoryDiagnosticDeviceTestは実MainActivityを使い、使用heap、scopeの子ジョブ数、受信イベント数、適用済みseqと会話数だけを記録する。
+本文と署名は診断ファイルへ書かない。
+readOnlyExisting=true、profileIdとpaneを指定する。
+durationSecondsは1〜120で、既定は90秒。
+160MiB以上の使用heapでは診断内でGC後を調べ、それでも160MiB以上、または子ジョブが200以上なら新たな入力を止めて終了する。
+これは診断用の閾値であり、本体のメモリ制御を実装したものではない。
+
+```bash
+adb -s "$SERIAL" shell am instrument -w -r \
+  -e class com.chun.pibridge.LiveMemoryDiagnosticDeviceTest \
+  -e readOnlyExisting true -e profileId "$PROFILE_ID" -e pane "$PANE" \
+  -e durationSeconds 60 \
+  com.chun.pibridge.test/androidx.test.runner.AndroidJUnitRunner \
+  > /tmp/pibridge-memory-diagnostic.log 2>&1
+```
+
+結果はアプリ内files/live-memory-diagnostic.jsonlにある。
+OKは診断が完走または安全終了したことだけを意味し、OOM解消の合格条件ではない。
+イベント0件の観測で受信キューの安定性を保証しない。
+instrumentation自体のメモリも含まれることに注意する。
+
+## 大きな履歴を通信から画面まで通す
+
+JsonPacketsDeviceTestは80MiB超の合成JSONの全本文、後続パケット、型、空入力、不正入力と入力予算を6件で確認する。
+会話、SSH設定と鍵は読まず、cacheDirの一時ファイルだけを使う。
+Goのlarge_history_test.goは24MiBを超える履歴の全本文、通常RPCの上限維持とsession.open出力を確認する。
+
+LargeHistoryDeviceTestとLargeHistoryUiDeviceTestは、明示された既存セッションを読むオプトイン試験である。
+readOnlyExisting=true、profileId、pane、sessionIdを必須とする。
+前者は実際のBridgeClientとSSHを通して履歴、同一性、後続pingと購読終了を確認し、本文は証拠へ保存しない。
+前者は署名を含むSSH受信バイト数が24MiB超であることを計数する。
+後者は実MainActivityとBridgeStoreで読込とcache保存を待ち、表示用投影後の署名が0件であることを確認する。
+cacheは投影によって小さくなるため、24MiB超という古い保存サイズ条件は使わない。
+後者の件数3000超という条件は、今回の大きな既存セッション用であり、小さい専用fixtureの合格条件には使わない。
+モデル送信、reload、abort、ターミナル入力、ペインの作成と終了は行わない。
+通常の閲覧に伴う最終閲覧時刻と会話cacheの更新は発生する。
+
+```bash
+adb -s "$SERIAL" shell am instrument -w -r \
+  -e class com.chun.pibridge.JsonPacketsDeviceTest \
+  com.chun.pibridge.test/androidx.test.runner.AndroidJUnitRunner \
+  > /tmp/pibridge-json-packets.log 2>&1
+
+adb -s "$SERIAL" shell am instrument -w -r \
+  -e class com.chun.pibridge.LargeHistoryDeviceTest,com.chun.pibridge.LargeHistoryUiDeviceTest \
+  -e readOnlyExisting true -e profileId "$PROFILE_ID" \
+  -e pane "$PANE" -e sessionId "$SESSION_ID" \
+  com.chun.pibridge.test/androidx.test.runner.AndroidJUnitRunner \
+  > /tmp/pibridge-live-large-history.log 2>&1
+```
+
+APKだけを更新しても、稼働中relayには旧上限が残る。
+relayを原子的に更新した後、新しいSSH接続を使って試験する。
+Pi拡張のreloadは不要である。
+
+## 長い会話のキャッシュとツール表示
+
+ConversationCacheDeviceTestはアプリのcacheDir内に独立したディレクトリとin-memory Roomを作る。
+本人の会話、profile、鍵は読まない。
+80MiB超の合成JSONの逐次保存と全文復元、旧形式のUTF-8チャンク移行、型と同一性、profile分離、空履歴、保存中断、キャンセルと同時要求を確認する。
+巨大履歴の検証でConversation.json()を呼ぶと全体の文字列化を再導入するため、本文ごとに一致を調べる。
+保存したファイルとテストDBは終了時に削除する。
+
+LongOutputUiTestは実MessageCardへ数MiBの合成ツール結果を渡して折り畳み表示を確認する。
+readの通常上限である2000行の展開と折り畳みも試す。
+モデル送信、SSH接続、Piの起動は不要である。
+
+```bash
+adb -s "$SERIAL" shell am instrument -w -r \
+  -e class com.chun.pibridge.ConversationCacheDeviceTest,com.chun.pibridge.LongOutputUiTest \
+  com.chun.pibridge.test/androidx.test.runner.AndroidJUnitRunner \
+  > /tmp/pibridge-long-output-tests.log 2>&1
+```
+
+`OK (11 tests)`を確認する。
+アプリの通常のheap上限で試し、largeHeapや本文の切り捨てで回避しない。
+
+
 ## リンクのタップ
 
 MarkdownLinkUiTestは合成したassistantメッセージを実際のMessageCardへ渡して表示する。

@@ -1,5 +1,6 @@
 package com.chun.pibridge
 
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.security.MessageDigest
@@ -37,7 +38,9 @@ class BridgeClient(private val trace: (String) -> Unit = {}) {
     private var writer: OutputStreamWriter? = null
     private val ids = AtomicLong()
     private val pending = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
-    @Volatile var events: (JSONObject) -> Unit = {}
+    // The consumer applies each event before we parse another packet. This bounds
+    // UI backlog; consumers must schedule RPCs rather than await them here.
+    @Volatile var events: suspend (JSONObject) -> Unit = {}
 
     suspend fun connect(profile: Profile, pem: String, connectTimeoutMs: Int = 10000) =
         withContext(Dispatchers.IO) {
@@ -125,30 +128,17 @@ class BridgeClient(private val trace: (String) -> Unit = {}) {
             command
         }
 
-    suspend fun readLoop(): Unit =
+    suspend fun readLoop(): Unit = readPackets(channel?.inputStream ?: error("not_connected"))
+
+    // The real SSH path and deterministic receive/backpressure tests use this same loop.
+    internal suspend fun readPackets(stream: InputStream): Unit =
         withContext(Dispatchers.IO) {
-            val stream = channel?.inputStream ?: error("not_connected")
             try {
-                val reader = InputStreamReader(stream, Charsets.UTF_8)
-                val buffer = StringBuilder()
-                val chunk = CharArray(8192)
+                val packets = JsonPackets(InputStreamReader(stream, Charsets.UTF_8))
                 while (currentCoroutineContext().isActive) {
-                    val n = reader.read(chunk)
-                    if (n < 0) break
-                    for (i in 0 until n) {
-                        val c = chunk[i]
-                        if (c == '\n') {
-                            if (buffer.isNotBlank()) {
-                                val p = JSONObject(buffer.toString())
-                                val id = p.optString("id")
-                                if (id.isNotEmpty()) pending.remove(id)?.complete(p) else events(p)
-                            }
-                            buffer.setLength(0)
-                        } else {
-                            buffer.append(c)
-                            require(buffer.length <= 24 * 1024 * 1024) { "frame_too_large" }
-                        }
-                    }
+                    val p = packets.next() ?: break
+                    val id = p.optString("id")
+                    if (id.isNotEmpty()) pending.remove(id)?.complete(p) else events(p)
                 }
                 error("SSH connection closed")
             } finally {

@@ -1,6 +1,5 @@
 package com.chun.pibridge
 
-import org.json.JSONArray
 import org.json.JSONObject
 
 /** Accumulate deltas by contentIndex; *_end replaces the block with its final value. */
@@ -19,7 +18,7 @@ fun accumulateStream(old: Conversation, snapshot: JSONObject, event: JSONObject?
                 } == true
             }
             ?.optJSONObject("message")
-    val content = JSONArray(previous?.optJSONArray("content")?.toString() ?: "[]")
+    val content = previous?.optJSONArray("content").shallowCopy()
     while (content.length() <= index) content.put(JSONObject())
     val block = content.optJSONObject(index) ?: JSONObject()
     val partial = snapshot.optJSONArray("content")?.optJSONObject(index)
@@ -27,20 +26,20 @@ fun accumulateStream(old: Conversation, snapshot: JSONObject, event: JSONObject?
         when (type) {
             "text_start" -> JSONObject().put("type", "text").put("text", "")
             "text_delta" ->
-                JSONObject(block.toString())
+                block.shallowCopy()
                     .put("type", "text")
                     .put("text", block.optString("text") + event.optString("delta"))
             "text_end" -> JSONObject().put("type", "text").put("text", event.optString("content"))
             "thinking_start" -> JSONObject().put("type", "thinking").put("thinking", "")
             "thinking_delta" ->
-                JSONObject(block.toString())
+                block.shallowCopy()
                     .put("type", "thinking")
                     .put("thinking", block.optString("thinking") + event.optString("delta"))
             "thinking_end" ->
                 JSONObject().put("type", "thinking").put("thinking", event.optString("content"))
-            "toolcall_start" -> JSONObject(partial?.toString() ?: "{}").put("type", "toolCall")
+            "toolcall_start" -> (partial?.shallowCopy() ?: JSONObject()).put("type", "toolCall")
             "toolcall_delta" ->
-                JSONObject(partial?.toString() ?: block.toString())
+                (partial ?: block).shallowCopy()
                     .put(
                         "argumentsText",
                         block.optString("argumentsText") + event.optString("delta"),
@@ -49,5 +48,5 @@ fun accumulateStream(old: Conversation, snapshot: JSONObject, event: JSONObject?
             else -> return snapshot
         }
     content.put(index, updated)
-    return JSONObject(snapshot.toString()).put("content", content)
+    return snapshot.shallowCopy().put("content", content)
 }
