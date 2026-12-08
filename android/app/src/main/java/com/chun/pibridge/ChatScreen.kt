@@ -189,7 +189,7 @@ fun ColumnScope.ChatScreen(store: BridgeStore, state: BridgeState) {
         val visibleEntries = visibleChatEntries(chat.entries, showThinking)
         val listState = rememberLazyListState()
         var positioned by remember(key) { mutableStateOf(false) }
-        LaunchedEffect(key, visibleEntries.size, visibleEntries.lastOrNull()?.toString()) {
+        LaunchedEffect(key, visibleEntries.size, visibleEntries.lastOrNull()) {
             val lastVisible =
                 listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: Int.MAX_VALUE
             if (

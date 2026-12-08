@@ -42,7 +42,16 @@ class ReloadOutputDeviceTest {
             ui.onNodeWithTag("messageInput").performTextInput("/reload")
             ui.onNodeWithTag("send").performClick()
         }
-        ui.waitUntil(25000) { store.state.value.reloadOutputs[pane]?.phase == "complete" }
+        try {
+            ui.waitUntil(25000) { store.state.value.reloadOutputs[pane]?.phase == "complete" }
+        } catch (e: Throwable) {
+            File(ui.activity.filesDir, "reload-failure-proof.json").writeText(JSONObject()
+                .put("sessionId", sid).put("error", store.state.value.error)
+                .put("output", store.state.value.reloadOutputs[pane]?.toString())
+                .put("sessionUi", store.state.value.sessionUi(pane).toString())
+                .put("selected", store.state.value.selected).toString())
+            throw e
+        }
         val result = store.state.value.reloadOutputs[pane]!!
         assertEquals(sid, result.sessionId)
         assertTrue(result.text.contains("Reloaded keybindings,"))

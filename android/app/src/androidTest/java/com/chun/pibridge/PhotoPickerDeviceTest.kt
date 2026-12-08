@@ -60,11 +60,15 @@ class PhotoPickerDeviceTest {
             val photo =
                 device.wait(
                     Until.findObject(
-                        By.descStartsWith(
-                            java.text
-                                .SimpleDateFormat("yyyy/M/d H:mm", java.util.Locale.JAPAN)
-                                .format(java.util.Date(created))
-                        )
+                        By.desc(java.util.regex.Pattern.compile(
+                            listOf("yyyy/M/d H:mm", "yyyy/MM/dd H:mm")
+                                .map { format ->
+                                    java.util.regex.Pattern.quote(
+                                        java.text.SimpleDateFormat(format, java.util.Locale.JAPAN)
+                                            .format(java.util.Date(created))
+                                    )
+                                }.joinToString(prefix = "^(?:", separator = "|", postfix = ").*")
+                        ))
                     ),
                     10000,
                 )

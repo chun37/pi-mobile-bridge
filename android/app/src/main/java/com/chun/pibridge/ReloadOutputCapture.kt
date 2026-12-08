@@ -7,6 +7,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
+/** Match the reset's authoritative identity, not transient discovery-list metadata. */
+internal fun reloadIdentityMatches(state: SessionUiState, sessionId: String, instanceId: String): Boolean =
+    sessionId.isNotEmpty() && instanceId.isNotEmpty() &&
+        state.sessionId == sessionId && state.instanceId == instanceId
+
 /** Bounded, read-only capture of the PC-side /reload output for one selected session.
  * The caller supplies [current] so a stale capture never overwrites a newer observation.
  */

@@ -11,6 +11,9 @@ fun BridgeState.reduceSessionPacket(key: String, packet: JSONObject): SessionPac
     if (!SessionUiReducer.accepts(execution, packet)) return SessionPacketResult(this)
     val updated = SessionUiReducer.event(execution, packet)
     val next = withSessionUi(key, if (selected == key) updated else SessionUiReducer.viewClosed(updated))
+    // Late packets from a closing subscription may update the session badge, but
+    // must not recreate an evicted full history. Reopening reconciles pending drafts.
+    if (selected != key) return SessionPacketResult(next)
     val chat = chats[key] ?: Conversation()
     val sid = packet.opt("sessionId") as? String ?: chat.sessionId
     val instance = packet.opt("instanceId") as? String ?: chat.instanceId
